@@ -10,6 +10,11 @@ import { formatCurrency } from '@/lib/currency';
 
 export default function ReceiptVoucher() {
     const [ledgers, setLedgers] = useState([]);
+    const [debitLedgers, setDebitLedgers] = useState([]);
+    const [creditLedgers, setCreditLedgers] = useState([]);
+    const [branches, setBranches] = useState([]);
+    const [selectedBranch, setSelectedBranch] = useState('');
+    const [activeBranch, setActiveBranch] = useState(null);
     const [activeTab, setActiveTab] = useState('create');
     const [formData, setFormData] = useState({
         date: new Date().toISOString().split('T')[0],
@@ -40,27 +45,66 @@ export default function ReceiptVoucher() {
 
     useEffect(() => {
         const storedUser = localStorage.getItem('user');
+        let parsedUser = null;
         if (storedUser) {
-            try { setUser(JSON.parse(storedUser)); } catch (e) {}
+            try {
+                parsedUser = JSON.parse(storedUser);
+                setUser(parsedUser);
+            } catch (e) {}
         }
-        fetchLedgers();
-        fetchHistory();
+        const initialBranch = parsedUser?.branchId ? String(parsedUser.branchId) : '';
+        setSelectedBranch(initialBranch);
+        fetchBranches();
+        fetchLedgers(initialBranch);
+        fetchHistory(initialBranch);
     }, []);
 
-    const fetchLedgers = async () => {
+    const fetchBranches = async () => {
         try {
-            const res = await api.get('/accounting/ledgers');
-            setLedgers(res.data);
+            const res = await api.get('/branches');
+            setBranches(res.data || []);
+        } catch (err) {
+            console.error('Failed to load branches', err);
+        }
+    };
+
+    const fetchLedgers = async (overrideBranchId) => {
+        const targetBranchId = overrideBranchId !== undefined ? overrideBranchId : selectedBranch;
+        const branchParam = targetBranchId || undefined;
+        try {
+            const [debitRes, creditRes, allRes] = await Promise.all([
+                api.get('/accounting/ledgers', {
+                    params: { voucherType: 'RECEIPT', side: 'DEBIT', details: 'true', branchId: branchParam }
+                }),
+                api.get('/accounting/ledgers', {
+                    params: { voucherType: 'RECEIPT', side: 'CREDIT', branchId: branchParam }
+                }),
+                api.get('/accounting/ledgers', {
+                    params: { branchId: branchParam }
+                })
+            ]);
+
+            if (debitRes.data && debitRes.data.ledgers) {
+                setDebitLedgers(debitRes.data.ledgers);
+                setActiveBranch(debitRes.data.branch || null);
+            } else {
+                setDebitLedgers(Array.isArray(debitRes.data) ? debitRes.data : []);
+                setActiveBranch(null);
+            }
+            setCreditLedgers(Array.isArray(creditRes.data) ? creditRes.data : (creditRes.data?.ledgers || []));
+            setLedgers(Array.isArray(allRes.data) ? allRes.data : (allRes.data?.ledgers || []));
         } catch (err) {
             console.error(err);
             toast.error('Failed to load ledgers');
         }
     };
 
-    const fetchHistory = async () => {
+    const fetchHistory = async (overrideBranchId) => {
+        const targetBranchId = overrideBranchId !== undefined ? overrideBranchId : selectedBranch;
         setHistoryLoading(true);
         try {
             let url = `/accounting/vouchers?voucherType=RECEIPT`;
+            if (targetBranchId) url += `&branchId=${targetBranchId}`;
             if (filterStartDate) url += `&startDate=${filterStartDate}`;
             if (filterEndDate) url += `&endDate=${filterEndDate}`;
             if (filterLedgerId) url += `&ledgerId=${filterLedgerId}`;
@@ -82,10 +126,12 @@ export default function ReceiptVoucher() {
         fetchHistoryWithParams('', '', '');
     };
 
-    const fetchHistoryWithParams = async (start, end, ledger) => {
+    const fetchHistoryWithParams = async (start, end, ledger, overrideBranchId) => {
+        const targetBranchId = overrideBranchId !== undefined ? overrideBranchId : selectedBranch;
         setHistoryLoading(true);
         try {
             let url = `/accounting/vouchers?voucherType=RECEIPT`;
+            if (targetBranchId) url += `&branchId=${targetBranchId}`;
             if (start) url += `&startDate=${start}`;
             if (end) url += `&endDate=${end}`;
             if (ledger) url += `&ledgerId=${ledger}`;
@@ -122,7 +168,10 @@ export default function ReceiptVoucher() {
                 });
                 toast.success('Receipt voucher updated successfully!');
             } else {
-                res = await api.post('/accounting/vouchers/receipt', formData);
+                res = await api.post('/accounting/vouchers/receipt', {
+                    ...formData,
+                    branchId: selectedBranch || undefined
+                });
                 toast.success(`Receipt voucher ${res.data.voucherNumber} created successfully!`);
 
                 // WhatsApp Integration for Receipts
@@ -216,18 +265,8 @@ export default function ReceiptVoucher() {
         setPrintVoucher(v);
     };
 
-    // Filter ledgers by type
-    const cashBankLedgers = ledgers.filter(l =>
-        (l.group?.name === 'Bank Accounts' || l.group?.name === 'Cash-in-Hand' || l.group?.name === 'Current Assets') &&
-        (l.name.toLowerCase().includes('cash') || l.name.toLowerCase().includes('bank') || l.name.toLowerCase().includes('paytm') || l.name.toLowerCase().includes('upi'))
-    );
-
-    const incomeLedgers = ledgers.filter(l =>
-        l.group?.groupType === 'INCOME' || l.group?.name === 'Sundry Debtors' || l.group?.name === 'Current Assets'
-    );
-
-    const selectedReceiptAccount = ledgers.find(l => l.id == formData.receiptAccount);
-    const selectedIncomeAccount = ledgers.find(l => l.id == formData.incomeAccount);
+    const selectedReceiptAccount = debitLedgers.find(l => l.id == formData.receiptAccount) || ledgers.find(l => l.id == formData.receiptAccount);
+    const selectedIncomeAccount = creditLedgers.find(l => l.id == formData.incomeAccount) || ledgers.find(l => l.id == formData.incomeAccount);
 
     return (
         <div className="w-full space-y-6 pb-12 animate-in fade-in duration-300">
@@ -249,7 +288,27 @@ export default function ReceiptVoucher() {
                     <p className="text-slate-500 text-xs font-medium mt-1 uppercase tracking-wider">Record cash or bank receipts</p>
                 </div>
 
-                <div className="flex bg-slate-100 p-1 rounded-lg w-fit shadow-inner">
+                <div className="flex flex-wrap items-center gap-3">
+                    {!user?.branchId && branches.length > 0 && (
+                        <select
+                            className="bg-white border border-slate-200 rounded-lg px-3 py-2 text-xs font-semibold text-slate-700 shadow-sm focus:outline-none focus:ring-2 focus:ring-primary cursor-pointer"
+                            value={selectedBranch}
+                            onChange={(e) => {
+                                const val = e.target.value;
+                                setSelectedBranch(val);
+                                fetchLedgers(val);
+                                fetchHistory(val);
+                            }}
+                        >
+                            <option value="">All Branches (Consolidated)</option>
+                            {branches.map(b => (
+                                <option key={b.id} value={b.id}>
+                                    {b.name} ({b.currencyCode || 'AED'})
+                                </option>
+                            ))}
+                        </select>
+                    )}
+                    <div className="flex bg-slate-100 p-1 rounded-lg w-fit shadow-inner">
                     <button
                         onClick={() => { setActiveTab('create'); if (!editId) resetForm(); }}
                         className={`px-5 py-2 rounded-lg text-xs font-medium uppercase tracking-wider transition-all flex items-center gap-2 ${activeTab === 'create' ? 'bg-white text-primary shadow-sm' : 'text-slate-500 hover:text-slate-800'}`}
@@ -262,6 +321,7 @@ export default function ReceiptVoucher() {
                     >
                         <FiList /> HISTORY
                     </button>
+                </div>
                 </div>
             </header>
 
@@ -337,13 +397,13 @@ export default function ReceiptVoucher() {
                                             <div className="flex items-center gap-2">
                                                 <div className={`w-1.5 h-1.5 rounded-full ${selectedReceiptAccount.currentBalance >= 0 ? 'bg-primary' : 'bg-red-500'}`} />
                                                 <span className="text-[10px] font-medium text-slate-500">
-                                                    Bal: {formatCurrency(Math.abs(selectedReceiptAccount.currentBalance), user?.branch || 'AED')} {selectedReceiptAccount.currentBalance >= 0 ? 'Dr' : 'Cr'}
+                                                    Bal: {formatCurrency(Math.abs(selectedReceiptAccount.currentBalance), activeBranch || user?.branch || 'AED')} {selectedReceiptAccount.currentBalance >= 0 ? 'Dr' : 'Cr'}
                                                 </span>
                                             </div>
                                         )}
                                     </div>
                                     <SearchableSelect
-                                        options={cashBankLedgers.map(l => ({ value: l.id, label: l.name }))}
+                                        options={debitLedgers.map(l => ({ value: l.id, label: `${l.name} (${l.group?.name})` }))}
                                         value={formData.receiptAccount}
                                         onChange={val => setFormData({ ...formData, receiptAccount: val })}
                                         placeholder="Select Cash/Bank Ledger..."
@@ -360,13 +420,13 @@ export default function ReceiptVoucher() {
                                             <div className="flex items-center gap-2">
                                                 <div className={`w-1.5 h-1.5 rounded-full ${selectedIncomeAccount.currentBalance >= 0 ? 'bg-primary' : 'bg-red-500'}`} />
                                                 <span className="text-[10px] font-medium text-slate-500">
-                                                    Bal: {formatCurrency(Math.abs(selectedIncomeAccount.currentBalance), user?.branch || 'AED')} {selectedIncomeAccount.currentBalance >= 0 ? 'Dr' : 'Cr'}
+                                                    Bal: {formatCurrency(Math.abs(selectedIncomeAccount.currentBalance), activeBranch || user?.branch || 'AED')} {selectedIncomeAccount.currentBalance >= 0 ? 'Dr' : 'Cr'}
                                                 </span>
                                             </div>
                                         )}
                                     </div>
                                     <SearchableSelect
-                                        options={incomeLedgers.map(l => ({ value: l.id, label: `${l.name} (${l.group?.name})` }))}
+                                        options={creditLedgers.map(l => ({ value: l.id, label: `${l.name} (${l.group?.name})` }))}
                                         value={formData.incomeAccount}
                                         onChange={val => setFormData({ ...formData, incomeAccount: val })}
                                         placeholder="Select Customer/Income Ledger..."
@@ -627,7 +687,7 @@ export default function ReceiptVoucher() {
                 details={[
                     { label: 'Voucher Date', value: formData.date },
                     { label: 'Received To', value: ledgers.find(l => l.id == formData.receiptAccount)?.name || 'N/A' },
-                    { label: 'Amount', value: formatCurrency(formData.amount || 0, user?.branch || 'AED') },
+                    { label: 'Amount', value: formatCurrency(formData.amount || 0, activeBranch || user?.branch || 'AED') },
                     { label: 'Reference', value: formData.reference || 'N/A' }
                 ]}
             />

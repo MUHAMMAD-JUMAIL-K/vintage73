@@ -1,6 +1,14 @@
 const prisma = require('../config/prisma');
 const asyncHandler = require('../middleware/asyncHandler');
-const { processSalePosting, processPurchasePosting, postTransaction, resolveBranchFilter } = require('../utils/accountingHelper');
+const {
+  processSalePosting,
+  processPurchasePosting,
+  postTransaction,
+  resolveBranchFilter,
+  isLedgerEligibleForReceipt,
+  getReceiptEligibilityContext,
+  validateReceiptVoucherLedgers
+} = require('../utils/accountingHelper');
 
 // ==================== ACCOUNT GROUPS ====================
 
@@ -33,7 +41,7 @@ exports.createAccountGroup = asyncHandler(async (req, res) => {
 // ==================== LEDGERS ====================
 
 exports.getLedgers = asyncHandler(async (req, res) => {
-  const { branchId: requestedBranchId, search, details } = req.query;
+  const { branchId: requestedBranchId, search, details, voucherType, side } = req.query;
   const { branchId, isConsolidated, activeBranch, branchFilter } = await resolveBranchFilter(req, requestedBranchId);
 
   const ledgersWhere = { isActive: true };
@@ -44,11 +52,21 @@ exports.getLedgers = asyncHandler(async (req, res) => {
     ];
   }
 
-  const ledgers = await prisma.ledger.findMany({
+  let ledgers = await prisma.ledger.findMany({
     where: ledgersWhere,
     include: { group: true },
     orderBy: { name: 'asc' }
   });
+
+  if (String(voucherType || '').toUpperCase() === 'RECEIPT' && side) {
+    const normalizedSide = String(side).toUpperCase();
+    if (normalizedSide === 'DEBIT' || normalizedSide === 'CREDIT') {
+      const { groupHierarchyMap, postingRules } = await getReceiptEligibilityContext(prisma);
+      ledgers = ledgers.filter(ledger =>
+        isLedgerEligibleForReceipt(ledger, normalizedSide, groupHierarchyMap, postingRules)
+      );
+    }
+  }
 
   const voucherWhere = {
     status: 'POSTED',
@@ -274,13 +292,16 @@ exports.createReceiptVoucher = asyncHandler(async (req, res) => {
   const { date, receiptAccount, incomeAccount, amount, narration, reference, branchId } = req.body;
   const user = req.user;
 
-  if (!receiptAccount || !incomeAccount || !amount) {
+  if (!receiptAccount || !incomeAccount || !amount || parseFloat(amount) <= 0) {
     res.status(400);
-    throw new Error('Missing required fields');
+    throw new Error('Missing or invalid required fields');
   }
 
+  await validateReceiptVoucherLedgers(prisma, receiptAccount, incomeAccount);
+
   const voucherNumber = await generateVoucherNumber('RECEIPT');
-  const targetBranchId = branchId ? parseInt(branchId) : (user?.branchId || null);
+  const { branchId: resolvedBranchId } = await resolveBranchFilter(req, branchId);
+  const targetBranchId = resolvedBranchId || user?.branchId || null;
 
   const voucher = await prisma.voucher.create({
     data: {
@@ -545,6 +566,24 @@ exports.updateVoucher = asyncHandler(async (req, res) => {
   }
 
   const result = await prisma.$transaction(async (tx) => {
+    const existingVoucher = await tx.voucher.findUnique({
+      where: { id: parseInt(id) },
+      select: { id: true, voucherType: true }
+    });
+
+    if (!existingVoucher) {
+      res.status(404);
+      throw new Error('Voucher not found');
+    }
+
+    if (existingVoucher.voucherType === 'RECEIPT') {
+      const debitEntry = entries.find(e => e.debitLedgerId || e.type === 'DEBIT');
+      const creditEntry = entries.find(e => e.creditLedgerId || e.type === 'CREDIT');
+      const debitId = debitEntry?.debitLedgerId || debitEntry?.ledgerId;
+      const creditId = creditEntry?.creditLedgerId || creditEntry?.ledgerId;
+      await validateReceiptVoucherLedgers(tx, debitId, creditId);
+    }
+
     // 1. Delete existing entries (Cascade is on schema, but explicit delete entries if needed)
     // Actually with onDelete: Cascade, we just need to replace them.
     // But Prisma doesn't have a "replace" for relations in update unless using disconnect/connect or deleteMany.
