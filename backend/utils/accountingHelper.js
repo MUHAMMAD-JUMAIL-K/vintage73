@@ -577,6 +577,190 @@ async function resolveBranchFilter(req, requestedBranchId) {
   };
 }
 
+/**
+ * Build a lookup map of AccountGroup id -> { group, ancestorNames: Set<string>, ancestorTypes: Set<string> }
+ * so sub-groups inherit eligibility from their parent groups.
+ */
+function buildGroupHierarchyMap(groups) {
+  const byId = new Map((groups || []).map(g => [g.id, g]));
+  const hierarchyMap = new Map();
+
+  for (const group of groups || []) {
+    const ancestorNames = new Set();
+    const ancestorTypes = new Set();
+    const visited = new Set();
+    let current = group;
+
+    while (current && !visited.has(current.id)) {
+      visited.add(current.id);
+      if (current.name) ancestorNames.add(current.name.trim().toLowerCase());
+      if (current.groupType) ancestorTypes.add(current.groupType.trim().toUpperCase());
+      current = current.parentId ? byId.get(current.parentId) : null;
+    }
+
+    hierarchyMap.set(group.id, { group, ancestorNames, ancestorTypes });
+  }
+
+  return hierarchyMap;
+}
+
+const RECEIPT_DEBIT_GROUP_NAMES = new Set(['cash-in-hand', 'bank accounts']);
+const RECEIPT_EXCLUDED_CREDIT_GROUPS = new Set(['cash-in-hand', 'bank accounts', 'stock-in-hand']);
+const RECEIPT_EXCLUDED_CREDIT_LEDGER_NAMES = new Set(['stock-in-hand']);
+
+/**
+ * Determine if a ledger is eligible for a Receipt Voucher on the given side ('DEBIT' | 'CREDIT')
+ * using AccountGroup hierarchy, groupType, and TransactionPosting rules.
+ */
+function isLedgerEligibleForReceipt(ledger, side, groupHierarchyMap, postingRules = []) {
+  if (!ledger || ledger.isActive === false) return false;
+
+  const normalizedSide = String(side || '').toUpperCase();
+  const groupInfo = groupHierarchyMap.get(ledger.groupId);
+  const ancestorNames = groupInfo?.ancestorNames || new Set(
+    ledger.group?.name ? [ledger.group.name.trim().toLowerCase()] : []
+  );
+  const ancestorTypes = groupInfo?.ancestorTypes || new Set(
+    ledger.group?.groupType ? [ledger.group.groupType.trim().toUpperCase()] : []
+  );
+
+  // Check explicit TransactionPosting rules first
+  const matchingRule = (postingRules || []).find(rule => {
+    if (rule.ledgerId !== ledger.id) return false;
+    const txType = String(rule.transactionType || '').toUpperCase();
+    const ruleSide = String(rule.side || '').toUpperCase();
+    const ruleRole = String(rule.role || '').toUpperCase();
+
+    if (normalizedSide === 'DEBIT') {
+      return (
+        (txType === 'RECEIPT' && ruleSide === 'DEBIT') ||
+        ((txType === 'RECEIPT' || txType === 'PAYMENT') && ['CASH', 'BANK', 'RECEIPT_DEBIT', 'DEPOSIT'].includes(ruleRole))
+      );
+    }
+
+    if (normalizedSide === 'CREDIT') {
+      return txType === 'RECEIPT' && ruleSide === 'CREDIT';
+    }
+
+    return false;
+  });
+
+  if (matchingRule) return true;
+
+  if (normalizedSide === 'DEBIT') {
+    // Destination Account (Debit): Cash-in-Hand, Bank Accounts, or their sub-groups
+    for (const name of ancestorNames) {
+      if (RECEIPT_DEBIT_GROUP_NAMES.has(name)) return true;
+    }
+    return false;
+  }
+
+  if (normalizedSide === 'CREDIT') {
+    // Source / Income Account (Credit):
+    // Exclude Cash/Bank (belongs in Contra) and Stock-in-Hand (inventory)
+    for (const name of ancestorNames) {
+      if (RECEIPT_EXCLUDED_CREDIT_GROUPS.has(name)) return false;
+    }
+    if (RECEIPT_EXCLUDED_CREDIT_LEDGER_NAMES.has(String(ledger.name || '').trim().toLowerCase())) {
+      return false;
+    }
+
+    // Allow Income, Equity/Capital, Liabilities (Loans, Creditors, Duties & Taxes, Current Liabilities),
+    // Sundry Debtors, and applicable Assets (Current Assets / Fixed Assets)
+    if (
+      ancestorTypes.has('INCOME') ||
+      ancestorTypes.has('EQUITY') ||
+      ancestorTypes.has('LIABILITIES') ||
+      ancestorNames.has('capital account') ||
+      ancestorNames.has('sundry debtors') ||
+      ancestorNames.has('current assets') ||
+      ancestorNames.has('fixed assets')
+    ) {
+      return true;
+    }
+
+    return false;
+  }
+
+  return false;
+}
+
+/**
+ * Fetch AccountGroups and TransactionPosting rules needed for Receipt Voucher eligibility.
+ */
+async function getReceiptEligibilityContext(client) {
+  const db = client || prisma;
+  const [groups, postingRules] = await Promise.all([
+    db.accountGroup.findMany({
+      select: { id: true, name: true, groupType: true, parentId: true }
+    }),
+    db.transactionPosting.findMany({
+      where: {
+        transactionType: { in: ['RECEIPT', 'PAYMENT'] }
+      },
+      select: { transactionType: true, role: true, side: true, ledgerId: true }
+    })
+  ]);
+
+  return {
+    groupHierarchyMap: buildGroupHierarchyMap(groups),
+    postingRules
+  };
+}
+
+/**
+ * Validate debit & credit ledgers for a Receipt Voucher against accounting rules.
+ */
+async function validateReceiptVoucherLedgers(client, debitLedgerId, creditLedgerId) {
+  const db = client || prisma;
+  const parsedDebitId = parseInt(debitLedgerId);
+  const parsedCreditId = parseInt(creditLedgerId);
+
+  if (!parsedDebitId || !parsedCreditId || isNaN(parsedDebitId) || isNaN(parsedCreditId)) {
+    const err = new Error('Valid Destination (Debit) and Source (Credit) ledgers are required');
+    err.status = 400;
+    throw err;
+  }
+
+  if (parsedDebitId === parsedCreditId) {
+    const err = new Error('Destination (Debit) and Source (Credit) accounts cannot be the same ledger');
+    err.status = 400;
+    throw err;
+  }
+
+  const [debitLedger, creditLedger, context] = await Promise.all([
+    db.ledger.findUnique({ where: { id: parsedDebitId }, include: { group: true } }),
+    db.ledger.findUnique({ where: { id: parsedCreditId }, include: { group: true } }),
+    getReceiptEligibilityContext(db)
+  ]);
+
+  if (!debitLedger || !debitLedger.isActive) {
+    const err = new Error('Selected Destination (Debit) ledger does not exist or is inactive');
+    err.status = 400;
+    throw err;
+  }
+
+  if (!creditLedger || !creditLedger.isActive) {
+    const err = new Error('Selected Source (Credit) ledger does not exist or is inactive');
+    err.status = 400;
+    throw err;
+  }
+
+  if (!isLedgerEligibleForReceipt(debitLedger, 'DEBIT', context.groupHierarchyMap, context.postingRules)) {
+    const err = new Error(`Ledger '${debitLedger.name}' (${debitLedger.group?.name || 'Unknown'}) is not an eligible receiving account for a Receipt Voucher`);
+    err.status = 400;
+    throw err;
+  }
+
+  if (!isLedgerEligibleForReceipt(creditLedger, 'CREDIT', context.groupHierarchyMap, context.postingRules)) {
+    const err = new Error(`Ledger '${creditLedger.name}' (${creditLedger.group?.name || 'Unknown'}) is not an eligible source/credit account for a Receipt Voucher`);
+    err.status = 400;
+    throw err;
+  }
+
+  return { debitLedger, creditLedger };
+}
+
 module.exports = {
   ensureLedger,
   postVoucher,
@@ -584,5 +768,9 @@ module.exports = {
   evaluateFormula,
   processSalePosting,
   processPurchasePosting,
-  resolveBranchFilter
+  resolveBranchFilter,
+  buildGroupHierarchyMap,
+  isLedgerEligibleForReceipt,
+  getReceiptEligibilityContext,
+  validateReceiptVoucherLedgers
 };
