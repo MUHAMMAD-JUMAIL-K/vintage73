@@ -558,12 +558,35 @@ exports.cancelVoucher = asyncHandler(async (req, res) => {
 // Update Voucher
 exports.updateVoucher = asyncHandler(async (req, res) => {
   const { id } = req.params;
-  const { date, narration, reference, totalAmount, entries } = req.body;
+  const { date, narration, reference, totalAmount, amount, entries, branchId } = req.body;
 
   if (!entries || !Array.isArray(entries) || entries.length === 0) {
     res.status(400);
     throw new Error('Voucher must have at least one entry');
   }
+
+  const debitTotal = entries
+    .filter(e => e.debitLedgerId || e.type === 'DEBIT')
+    .reduce((sum, e) => sum + parseFloat(e.amount || 0), 0);
+  const creditTotal = entries
+    .filter(e => e.creditLedgerId || e.type === 'CREDIT')
+    .reduce((sum, e) => sum + parseFloat(e.amount || 0), 0);
+
+  if (Math.abs(debitTotal - creditTotal) > 0.01) {
+    res.status(400);
+    throw new Error(`Total debits (${debitTotal}) must equal total credits (${creditTotal})`);
+  }
+
+  const rawTotal = totalAmount !== undefined ? totalAmount : (amount !== undefined ? amount : debitTotal);
+  const parsedTotalAmount = parseFloat(rawTotal);
+  if (isNaN(parsedTotalAmount) || parsedTotalAmount <= 0) {
+    res.status(400);
+    throw new Error('Voucher total amount must be greater than 0');
+  }
+
+  const resolvedBranch = branchId !== undefined && branchId !== '' && branchId !== null
+    ? (await resolveBranchFilter(req, branchId)).branchId
+    : undefined;
 
   const result = await prisma.$transaction(async (tx) => {
     const existingVoucher = await tx.voucher.findUnique({
@@ -598,7 +621,8 @@ exports.updateVoucher = asyncHandler(async (req, res) => {
         date: date ? new Date(date) : undefined,
         narration,
         reference,
-        totalAmount: totalAmount ? parseFloat(totalAmount) : undefined,
+        totalAmount: parsedTotalAmount,
+        branchId: resolvedBranch,
         entries: {
           create: entries.map(e => ({
             debitLedgerId: e.debitLedgerId ? parseInt(e.debitLedgerId) : (e.type === 'DEBIT' ? parseInt(e.ledgerId) : null),
@@ -609,7 +633,13 @@ exports.updateVoucher = asyncHandler(async (req, res) => {
         }
       },
       include: {
-        entries: true
+        branch: true,
+        entries: {
+          include: {
+            debitLedger: true,
+            creditLedger: true
+          }
+        }
       }
     });
 
