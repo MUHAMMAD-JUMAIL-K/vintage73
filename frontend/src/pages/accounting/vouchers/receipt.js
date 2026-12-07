@@ -163,6 +163,8 @@ export default function ReceiptVoucher() {
                 ];
                 res = await api.put(`/accounting/vouchers/${editId}`, {
                     ...formData,
+                    totalAmount: parseFloat(formData.amount),
+                    branchId: selectedBranch || undefined,
                     entries: apiEntries,
                     voucherType: 'RECEIPT'
                 });
