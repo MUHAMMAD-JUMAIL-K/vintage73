@@ -351,6 +351,8 @@ export default function AdvancedSalesReturn() {
           originalUnitPrice: unitPrice,
           discountAmount: 0,
           discountPercent: 0,
+          minDiscount: product.minDiscount,
+          maxDiscount: product.maxDiscount,
           taxRate,
           isTaxInclusive: product.isTaxInclusive === true,
           availableStock: sizeStock,
@@ -380,6 +382,28 @@ export default function AdvancedSalesReturn() {
     setNewCart(newCart.filter((i) => i.cartKey !== cartKey));
   };
 
+  const updateNewCartDiscount = (cartKey, type, value) => {
+    setNewCart((prev) =>
+      prev.map((item) => {
+        if (item.cartKey !== cartKey) return item;
+        let newPercent = item.discountPercent || 0;
+        let newAmount = item.discountAmount || 0;
+
+        if (type === 'percent') {
+          newPercent = parseFloat(value) || 0;
+          newAmount = (item.unitPrice * newPercent) / 100;
+          newAmount = parseFloat(newAmount.toFixed(2));
+        } else if (type === 'amount') {
+          newAmount = parseFloat(value) || 0;
+          newPercent = item.unitPrice > 0 ? (newAmount / item.unitPrice) * 100 : 0;
+          newPercent = parseFloat(newPercent.toFixed(2));
+        }
+
+        return { ...item, discountPercent: newPercent, discountAmount: newAmount };
+      })
+    );
+  };
+
   // --- Financial Calculations ---
   const activeReturnedItems = useMemo(
     () => returnItems.filter((i) => i.returnQty > 0),
@@ -392,6 +416,14 @@ export default function AdvancedSalesReturn() {
       return sum + lineVal;
     }, 0);
   }, [activeReturnedItems]);
+
+  const newPurchaseCatalogTotal = useMemo(() => {
+    return newCart.reduce((sum, item) => sum + item.quantity * item.unitPrice, 0);
+  }, [newCart]);
+
+  const newPurchaseTotalDiscount = useMemo(() => {
+    return newCart.reduce((sum, item) => sum + item.quantity * (item.discountAmount || 0), 0);
+  }, [newCart]);
 
   const newPurchaseTotal = useMemo(() => {
     return newCart.reduce((sum, item) => {
@@ -507,6 +539,17 @@ export default function AdvancedSalesReturn() {
     for (const item of activeReturnedItems) {
       if (item.returnQty > item.remainingQty) {
         toast.error(`Cannot return ${item.returnQty} units of "${item.product?.name || item.name}". Only ${item.remainingQty} units eligible.`);
+        return;
+      }
+    }
+
+    // Validate discounts on new/exchange items (same as POS)
+    for (const item of newCart) {
+      if (!item.discountPercent || item.discountPercent === 0) continue;
+      const effectiveMax = (item.maxDiscount !== null && item.maxDiscount !== undefined) ? item.maxDiscount : 100;
+      const effectiveMin = (item.minDiscount !== null && item.minDiscount !== undefined) ? item.minDiscount : 0;
+      if (item.discountPercent < effectiveMin || item.discountPercent > effectiveMax) {
+        toast.error(`Discount for ${item.name} must be between ${effectiveMin}% and ${effectiveMax}%`);
         return;
       }
     }
@@ -1076,61 +1119,129 @@ export default function AdvancedSalesReturn() {
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-slate-50">
-                            {newCart.map((item) => (
-                              <tr key={item.cartKey} className="hover:bg-emerald-50/20">
-                                <td className="py-2.5 px-2">
-                                  <div className="font-semibold text-slate-800 leading-tight">{item.name}</div>
-                                  <div className="text-[10px] text-slate-400 font-mono">
-                                    {item.size ? `Size: ${item.size}` : item.barcode || 'Variant'}
-                                  </div>
-                                </td>
-                                <td className="py-2.5 px-2 text-center font-mono text-[11px] text-slate-500">
-                                  {item.availableStock}
-                                </td>
-                                <td className="py-2.5 px-2 text-center">
-                                  <div className="inline-flex items-center border border-slate-200 rounded overflow-hidden">
+                            {newCart.map((item) => {
+                              const discAmt = parseFloat(item.discountAmount || 0);
+                              const netUnit = Math.max(0, item.unitPrice - discAmt);
+                              const lineSub = item.quantity * netUnit;
+                              let lineTax = 0;
+                              if (item.taxRate > 0) {
+                                lineTax = item.isTaxInclusive
+                                  ? lineSub - lineSub / (1 + item.taxRate / 100)
+                                  : (lineSub * item.taxRate) / 100;
+                              }
+                              const lineTotal = item.isTaxInclusive ? lineSub : lineSub + lineTax;
+
+                              return (
+                                <tr key={item.cartKey} className="hover:bg-emerald-50/20">
+                                  <td className="py-2.5 px-2">
+                                    <div className="font-semibold text-slate-800 leading-tight">{item.name}</div>
+                                    <div className="text-[10px] text-slate-400 font-mono">
+                                      {item.size ? `Size: ${item.size}` : item.barcode || 'Variant'}
+                                    </div>
+                                    {/* POS-style per-product discount (% and Amount) */}
+                                    <div className="flex items-center gap-1 mt-1.5">
+                                      <div className="flex items-center border border-slate-200 rounded overflow-hidden h-6 bg-slate-50">
+                                        <input
+                                          type="number"
+                                          min="0"
+                                          max="100"
+                                          step="0.01"
+                                          className="w-11 text-center text-[10px] bg-transparent outline-none focus:bg-white transition-colors font-mono"
+                                          placeholder="%"
+                                          title="Discount %"
+                                          value={item.discountPercent || ''}
+                                          onChange={(e) => updateNewCartDiscount(item.cartKey, 'percent', e.target.value)}
+                                        />
+                                        <span className="px-1 text-[10px] text-slate-400 bg-slate-100 border-l border-slate-200 h-full flex items-center">
+                                          %
+                                        </span>
+                                      </div>
+                                      <div className="flex items-center border border-slate-200 rounded overflow-hidden h-6 bg-slate-50">
+                                        <span className="px-1 text-[10px] text-slate-400 bg-slate-100 border-r border-slate-200 h-full flex items-center">
+                                          {curSymbol}
+                                        </span>
+                                        <input
+                                          type="number"
+                                          min="0"
+                                          step="0.01"
+                                          className="w-12 text-center text-[10px] bg-transparent outline-none focus:bg-white transition-colors font-mono"
+                                          placeholder="Amt"
+                                          title="Discount Amount per unit"
+                                          value={item.discountAmount || ''}
+                                          onChange={(e) => updateNewCartDiscount(item.cartKey, 'amount', e.target.value)}
+                                        />
+                                      </div>
+                                    </div>
+                                  </td>
+                                  <td className="py-2.5 px-2 text-center font-mono text-[11px] text-slate-500">
+                                    {item.availableStock}
+                                  </td>
+                                  <td className="py-2.5 px-2 text-center">
+                                    <div className="inline-flex items-center border border-slate-200 rounded overflow-hidden">
+                                      <button
+                                        type="button"
+                                        onClick={() => updateNewCartQty(item.cartKey, item.quantity - 1)}
+                                        className="px-1.5 py-0.5 text-xs text-slate-500 hover:bg-slate-100"
+                                      >
+                                        -
+                                      </button>
+                                      <span className="w-7 text-center font-bold text-slate-900 font-mono text-xs">
+                                        {item.quantity}
+                                      </span>
+                                      <button
+                                        type="button"
+                                        onClick={() => updateNewCartQty(item.cartKey, item.quantity + 1)}
+                                        className="px-1.5 py-0.5 text-xs text-slate-500 hover:bg-slate-100"
+                                      >
+                                        +
+                                      </button>
+                                    </div>
+                                  </td>
+                                  <td className="py-2.5 px-2 text-right font-mono text-slate-700">
+                                    {discAmt > 0 ? (
+                                      <div>
+                                        <div className="text-[10px] text-slate-400 line-through">{fmt(item.unitPrice)}</div>
+                                        <div className="font-semibold text-emerald-700">{fmt(netUnit)}</div>
+                                      </div>
+                                    ) : (
+                                      fmt(item.unitPrice)
+                                    )}
+                                  </td>
+                                  <td className="py-2.5 px-2 text-right font-bold font-mono text-slate-900">
+                                    {fmt(lineTotal)}
+                                  </td>
+                                  <td className="py-2.5 px-2 text-center">
                                     <button
-                                      type="button"
-                                      onClick={() => updateNewCartQty(item.cartKey, item.quantity - 1)}
-                                      className="px-1.5 py-0.5 text-xs text-slate-500 hover:bg-slate-100"
+                                      onClick={() => removeNewCartItem(item.cartKey)}
+                                      className="text-slate-400 hover:text-rose-600 transition-colors"
                                     >
-                                      -
+                                      <FiTrash2 className="text-xs" />
                                     </button>
-                                    <span className="w-7 text-center font-bold text-slate-900 font-mono text-xs">
-                                      {item.quantity}
-                                    </span>
-                                    <button
-                                      type="button"
-                                      onClick={() => updateNewCartQty(item.cartKey, item.quantity + 1)}
-                                      className="px-1.5 py-0.5 text-xs text-slate-500 hover:bg-slate-100"
-                                    >
-                                      +
-                                    </button>
-                                  </div>
-                                </td>
-                                <td className="py-2.5 px-2 text-right font-mono text-slate-700">
-                                  {fmt(item.unitPrice)}
-                                </td>
-                                <td className="py-2.5 px-2 text-right font-bold font-mono text-slate-900">
-                                  {fmt(item.quantity * item.unitPrice)}
-                                </td>
-                                <td className="py-2.5 px-2 text-center">
-                                  <button
-                                    onClick={() => removeNewCartItem(item.cartKey)}
-                                    className="text-slate-400 hover:text-rose-600 transition-colors"
-                                  >
-                                    <FiTrash2 className="text-xs" />
-                                  </button>
-                                </td>
-                              </tr>
-                            ))}
+                                  </td>
+                                </tr>
+                              );
+                            })}
                           </tbody>
                         </table>
                       </div>
 
-                      <div className="pt-2 border-t flex justify-between items-center text-xs">
-                        <span className="text-slate-500">New Purchase Subtotal:</span>
-                        <span className="font-bold font-mono text-emerald-700">{fmt(newPurchaseTotal)}</span>
+                      <div className="pt-2 border-t space-y-1 text-xs">
+                        {newPurchaseTotalDiscount > 0 && (
+                          <>
+                            <div className="flex justify-between items-center text-[11px] text-slate-500">
+                              <span>Catalog Subtotal:</span>
+                              <span className="font-mono">{fmt(newPurchaseCatalogTotal)}</span>
+                            </div>
+                            <div className="flex justify-between items-center text-[11px] text-orange-600 font-medium">
+                              <span>Product Discount:</span>
+                              <span className="font-mono">- {fmt(newPurchaseTotalDiscount)}</span>
+                            </div>
+                          </>
+                        )}
+                        <div className="flex justify-between items-center">
+                          <span className="text-slate-500">New Purchase Subtotal:</span>
+                          <span className="font-bold font-mono text-emerald-700">{fmt(newPurchaseTotal)}</span>
+                        </div>
                       </div>
                     </div>
                   )}
@@ -1148,6 +1259,13 @@ export default function AdvancedSalesReturn() {
                       <span className="text-slate-300">Total Return Credit:</span>
                       <span className="font-mono font-bold text-amber-400">{fmt(returnCreditTotal)}</span>
                     </div>
+
+                    {newPurchaseTotalDiscount > 0 && (
+                      <div className="flex justify-between items-center text-orange-300">
+                        <span>Product Discount:</span>
+                        <span className="font-mono font-bold">- {fmt(newPurchaseTotalDiscount)}</span>
+                      </div>
+                    )}
 
                     <div className="flex justify-between items-center">
                       <span className="text-slate-300">New Purchase Total:</span>
